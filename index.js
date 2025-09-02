@@ -18,6 +18,12 @@ let botState = {
     authorizedUsers: new Set(config.ADMIN_USER_IDS)
 };
 
+// Переменные для CoinGecko API
+let coingeckoCallCount = 0;
+let lastCoinGeckoCall = 0;
+let coinGeckoCache = {};
+let cacheTimestamp = 0;
+
 // Проверка прав пользователя
 function isUserAuthorized(userId) {
     return botState.authorizedUsers.has(userId.toString()) ||
@@ -34,10 +40,12 @@ bot.onText(/\/start/, (msg) => {
         return;
     }
 
-    const message = `🤖 Crypto Monitor Bot\n
+    const message = `🤖 Crypto Monitor Bot (CoinGecko)\n
 📊 Статус: ${botState.isActive ? '🟢 АКТИВЕН' : '🔴 ВЫКЛЮЧЕН'}
-⏰ Интервал: 10 секунд
+⏰ Интервал: 5 минут
 💰 Мониторинг: ${config.MONITORING_COINS.length} монет
+📈 API: CoinGecko
+🔔 Порог: ±${config.THRESHOLD_PERCENT}%
 
 Команды:
 /start - Информация о боте
@@ -46,7 +54,8 @@ bot.onText(/\/start/, (msg) => {
 /status - 📊 Статус бота
 /addcoin (coin) - ➕ Добавить монету
 /removecoin (coin) - ➖ Удалить монету
-/setthreshold (percent) - 📈 Установить порог`;
+/setthreshold (percent) - 📈 Установить порог
+/prices - 💰 Текущие цены`;
 
     bot.sendMessage(chatId, message);
 });
@@ -107,7 +116,9 @@ bot.onText(/\/status/, (msg) => {
 Монет в отслеживании: ${Object.keys(botState.previousPrices).length}
 Последняя проверка: ${new Date(botState.lastApiCallTime).toLocaleTimeString()}
 Мониторинг: ${config.MONITORING_COINS.join(', ')}
-Порог уведомлений: ${config.THRESHOLD_PERCENT}%`;
+Порог уведомлений: ±${config.THRESHOLD_PERCENT}%
+API: CoinGecko
+Вызовов CoinGecko: ${coingeckoCallCount}/мин`;
 
     bot.sendMessage(chatId, statusMessage);
 });
@@ -155,7 +166,7 @@ bot.onText(/\/removecoin (.+)/, (msg, match) => {
 });
 
 // Установка порога /setthreshold
-bot.onText(/\/setthreshold (-?\d+)/, (msg, match) => {
+bot.onText(/\/setthreshold (\d+)/, (msg, match) => {
     const chatId = msg.chat.id;
     const userId = msg.from.id;
     const percent = parseInt(match[1]);
@@ -166,42 +177,67 @@ bot.onText(/\/setthreshold (-?\d+)/, (msg, match) => {
     }
 
     config.THRESHOLD_PERCENT = percent;
-    bot.sendMessage(chatId, `✅ Порог уведомлений установлен: ${percent}%`);
+    bot.sendMessage(chatId, `✅ Порог уведомлений установлен: ±${percent}%`);
 });
 
-// Функции для работы с API (остаются без изменений)
-async function getPricesFromBinance() {
+// Функция для CoinGecko API с кэшированием
+async function getPricesFromCoinGecko() {
+    const now = Date.now();
+
+    // Используем кэш если данные свежие (младше 5 минут)
+    if (now - cacheTimestamp < 300000 && Object.keys(coinGeckoCache).length > 0) {
+        console.log('📦 Используем кэшированные данные CoinGecko');
+        return Object.values(coinGeckoCache);
+    }
+
+    // Проверяем лимиты API (30 запросов в минуту)
+    if (coingeckoCallCount >= 30 && now - lastCoinGeckoCall < 60000) {
+        const waitTime = 60000 - (now - lastCoinGeckoCall);
+        console.log(`⏳ Лимит API, ждем ${waitTime/1000} секунд...`);
+        await new Promise(resolve => setTimeout(resolve, waitTime));
+        coingeckoCallCount = 0;
+    }
+
     try {
-        console.log('📡 Запрос данных с Binance...');
+        console.log('📡 Запрос данных с CoinGecko...');
+
         const response = await axios.get(
-            'https://api.binance.com/api/v3/ticker/24hr',
-            { timeout: 5000 }
+            'https://api.coingecko.com/api/v3/coins/markets',
+            {
+                params: {
+                    vs_currency: 'usd',
+                    ids: config.MONITORING_COINS.join(','),
+                    order: 'market_cap_desc',
+                    per_page: 100,
+                    page: 1,
+                    sparkline: false,
+                    price_change_percentage: '24h'
+                },
+                timeout: 15000
+            }
         );
 
-        const result = response.data
-            .filter(ticker => ticker.symbol.endsWith('USDT'))
-            .map(ticker => {
-                const coinSymbol = ticker.symbol.replace('USDT', '').toLowerCase();
-                return {
-                    id: coinSymbol,
-                    symbol: coinSymbol.toUpperCase(),
-                    name: coinSymbol,
-                    current_price: parseFloat(ticker.lastPrice),
-                    price_change_percentage: parseFloat(ticker.priceChangePercent),
-                    volume: parseFloat(ticker.volume),
-                    high: parseFloat(ticker.highPrice),
-                    low: parseFloat(ticker.lowPrice)
-                };
-            })
-            .filter(coin => config.MONITORING_COINS.includes(coin.id));
+        coingeckoCallCount++;
+        lastCoinGeckoCall = Date.now();
+        cacheTimestamp = now;
 
-        console.log(`✅ Найдено монет: ${result.length}`);
-        console.log(`📊 Монеты: ${result.map(coin => coin.symbol).join(', ')}`);
+        // Обновляем кэш
+        response.data.forEach(coin => {
+            coinGeckoCache[coin.id] = coin;
+        });
 
-        return result;
+        console.log(`✅ Получено ${response.data.length} монет от CoinGecko`);
+        return response.data;
+
     } catch (error) {
-        console.error('❌ Ошибка Binance:', error.message);
-        return [];
+        console.error('❌ Ошибка CoinGecko API:', error.message);
+
+        if (error.response?.status === 429) {
+            console.log('🚫 Превышен лимит запросов, используем кэш');
+        }
+
+        // Возвращаем кэшированные данные при ошибке
+        return Object.values(coinGeckoCache);
     }
 }
 
@@ -210,17 +246,24 @@ function calculatePriceChange(currentPrice, previousPrice) {
     return ((currentPrice - previousPrice) / previousPrice) * 100;
 }
 
-async function sendTelegramNotification(coin, currentPrice, changePercent) {
-    const emoji = changePercent <= 0 ? '🔻' : '🔺';
-    const trend = changePercent <= 0 ? 'УПАЛА' : 'ВЫРОСЛА';
+async function sendTelegramNotification(coin, currentPrice, changePercent, isPump) {
+    const emoji = isPump ? '🚀' : '🔻';
+    const trend = isPump ? 'ВЫРОСЛА' : 'УПАЛА';
+    const color = isPump ? '🟢' : '🔴';
 
-    const message = `${emoji} ALERT: ${coin.symbol} ${trend} на ${Math.abs(changePercent).toFixed(2)}%!\n
-Цена: $${currentPrice.toFixed(2)}
-Изменение: ${changePercent.toFixed(2)}%`;
+    const message = `${emoji} ${color} ALERT: ${coin.name} (${coin.symbol.toUpperCase()}) ${trend} на ${Math.abs(changePercent).toFixed(2)}%!\n
+💰 Цена: $${currentPrice.toFixed(2)}
+📊 Изменение: ${changePercent.toFixed(2)}%
+🏆 Ранг: #${coin.market_cap_rank}
+📈 Капитализация: $${coin.market_cap?.toLocaleString() || 'N/A'}
+🔄 Объем 24ч: $${coin.total_volume?.toLocaleString() || 'N/A'}
+
+🕐 ${new Date().toLocaleTimeString()}
+📅 ${new Date().toLocaleDateString()}`;
 
     try {
         await bot.sendMessage(config.TELEGRAM_CHAT_ID, message);
-        console.log(`📤 Уведомление: ${coin.symbol}`);
+        console.log(`📤 Уведомление отправлено: ${coin.symbol.toUpperCase()}`);
     } catch (error) {
         console.error('❌ Ошибка Telegram:', error.message);
     }
@@ -228,110 +271,47 @@ async function sendTelegramNotification(coin, currentPrice, changePercent) {
 
 async function monitorCryptocurrencies() {
     if (!botState.isActive) {
-        console.log('⏸️  Мониторинг отключен, пропускаем проверку');
+        console.log('⏸️  Мониторинг отключен');
         return;
     }
 
     try {
-        console.log('🔍 Начинаем проверку...');
-        const coins = await getPricesFromBinance();
+        console.log('🔍 Начинаем проверку CoinGecko...');
+        const coins = await getPricesFromCoinGecko();
         botState.apiCallCount++;
         botState.lastApiCallTime = Date.now();
 
-        console.log(`📊 Получено ${coins.length} монет для обработки`);
-
         if (coins.length === 0) {
-            console.log('⚠️  Не получено данных о монетах');
+            console.log('⚠️  Нет данных для обработки');
             return;
         }
 
-        let processed = 0;
+        let alertsSent = 0;
         for (const coin of coins) {
             const previousPrice = botState.previousPrices[coin.id];
             const currentPrice = coin.current_price;
 
-            console.log(`💰 ${coin.symbol}: $${currentPrice} (предыдущая: ${previousPrice || 'нет'})`);
-
             if (previousPrice && previousPrice > 0) {
                 const changePercent = calculatePriceChange(currentPrice, previousPrice);
-                console.log(`📈 ${coin.symbol}: изменение ${changePercent.toFixed(2)}%`);
 
+                // Проверяем диапазон ±5%
                 if (Math.abs(changePercent) >= config.THRESHOLD_PERCENT) {
-                    console.log(`🚨 ALERT: ${coin.symbol} упала на ${changePercent.toFixed(2)}%`);
-                    await sendTelegramNotification(coin, currentPrice, changePercent);
+                    const isPump = changePercent > 0;
+                    console.log(`🚨 ${coin.symbol.toUpperCase()} ${isPump ? '🟢' : '🔴'} ${Math.abs(changePercent).toFixed(2)}%`);
+                    await sendTelegramNotification(coin, currentPrice, changePercent, isPump);
+                    alertsSent++;
                 }
-            } else {
-                console.log(`✅ Первое получение цены для ${coin.symbol}`);
             }
 
             botState.previousPrices[coin.id] = currentPrice;
-            processed++;
         }
 
-        console.log(`✅ Обработано ${processed} монет`);
-        console.log(`📋 Всего отслеживается: ${Object.keys(botState.previousPrices).length} монет`);
+        console.log(`✅ Обработано ${coins.length} монет, уведомлений: ${alertsSent}`);
 
     } catch (error) {
         console.error('❌ Ошибка мониторинга:', error.message);
     }
 }
-
-function startMonitoring() {
-    console.log('🟢 Запуск мониторинга...');
-
-    // Очищаем предыдущий интервал если был
-    if (botState.monitoringInterval) {
-        clearInterval(botState.monitoringInterval);
-    }
-
-    // Запускаем мониторинг каждые 10 секунд
-    botState.monitoringInterval = setInterval(monitorCryptocurrencies, 10000);
-
-    // Первая проверка сразу
-    setTimeout(monitorCryptocurrencies, 1000);
-}
-
-function stopMonitoring() {
-    console.log('🔴 Остановка мониторинга...');
-
-    if (botState.monitoringInterval) {
-        clearInterval(botState.monitoringInterval);
-        botState.monitoringInterval = null;
-    }
-
-    // Очищаем цены
-    botState.previousPrices = {};
-}
-
-// Команда для проверки доступных монет /coins
-bot.onText(/\/coins/, async (msg) => {
-    const chatId = msg.chat.id;
-    const userId = msg.from.id;
-
-    if (!isUserAuthorized(userId)) {
-        bot.sendMessage(chatId, '❌ У вас нет прав для управления ботом');
-        return;
-    }
-
-    try {
-        const response = await axios.get(
-            'https://api.binance.com/api/v3/ticker/24hr',
-            { timeout: 5000 }
-        );
-
-        const allCoins = response.data
-            .filter(ticker => ticker.symbol.endsWith('USDT'))
-            .map(ticker => ticker.symbol.replace('USDT', '').toLowerCase())
-            .sort();
-
-        // Показываем первые 20 монет
-        const message = `📊 Доступные монеты на Binance (первые 20):\n\n${allCoins.slice(0, 20).join(', ')}\n\n...и еще ${allCoins.length - 20} других`;
-
-        bot.sendMessage(chatId, message);
-    } catch (error) {
-        bot.sendMessage(chatId, '❌ Ошибка при получении списка монет');
-    }
-});
 
 // Команда для проверки текущих цен /prices
 bot.onText(/\/prices/, async (msg) => {
@@ -343,7 +323,7 @@ bot.onText(/\/prices/, async (msg) => {
         return;
     }
 
-    const coins = await getPricesFromBinance();
+    const coins = await getPricesFromCoinGecko();
 
     if (coins.length === 0) {
         bot.sendMessage(chatId, '❌ Не удалось получить цены');
@@ -351,18 +331,52 @@ bot.onText(/\/prices/, async (msg) => {
     }
 
     const message = coins.map(coin =>
-        `${coin.symbol}: $${coin.current_price.toFixed(2)}`
+        `${coin.symbol.toUpperCase()}: $${coin.current_price.toFixed(2)} (${coin.price_change_percentage_24h?.toFixed(2) || '0.00'}%)`
     ).join('\n');
 
     bot.sendMessage(chatId, `📊 Текущие цены:\n\n${message}`);
 });
+
+
+function startMonitoring() {
+    console.log('🟢 Запуск минутного мониторинга (CoinGecko)...');
+
+    // Очищаем предыдущие задачи cron если были
+    if (botState.monitoringTask) {
+        botState.monitoringTask.stop();
+    }
+
+    // Запускаем мониторинг по расписанию из config ('* * * * *' - каждая минута)
+    botState.monitoringTask = cron.schedule(config.CHECK_INTERVAL, () => {
+        if (botState.isActive) {
+            monitorCryptocurrencies();
+        }
+    });
+
+    // Первая проверка сразу
+    setTimeout(monitorCryptocurrencies, 2000);
+}
+
+function stopMonitoring() {
+    console.log('🔴 Остановка мониторинга...');
+
+    if (botState.monitoringTask) {
+        botState.monitoringTask.stop();
+        botState.monitoringTask = null;
+    }
+
+    // Очищаем цены
+    botState.previousPrices = {};
+}
 
 // Веб-сервер
 app.get('/', (req, res) => {
     res.json({
         status: botState.isActive ? 'active' : 'inactive',
         monitored_coins: config.MONITORING_COINS,
-        api_calls: botState.apiCallCount
+        api_calls: botState.apiCallCount,
+        coingecko_calls: coingeckoCallCount,
+        source: 'coingecko'
     });
 });
 
